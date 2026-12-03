@@ -14,13 +14,23 @@
 #     PROPUESTA: pendiente de validación por el experto técnico.
 #   - Puntuación ponderada: original = 1.0, sinónimo = PESO_SINONIMO, término
 #     genérico (ej: "motor") pesa PESO_GENERICO y no basta por sí solo (obs. 4.1/4.3).
+#
+# Cambios de la versión v4 (segunda revisión funcional, 14/11/2026):
+#   - Equivalencias nuevas: gasolina/combustible, tanque/depósito, EVAP, ventilador/
+#     electroventilador, inactivo/sin funcionar y más formas de «sobrecalentamiento»
+#     (obs. 4.1 y 4.3). PROPUESTA: pendiente de validación por el experto técnico.
+#   - Componentes nombrados (ej: «tanque», «ventilador»): si el técnico nombra uno y la
+#     regla no lo menciona, la regla no se recomienda aunque supere el umbral (obs. 4.1).
+#   - Zona gris: coincidencia entre el umbral y ZONA_GRIS_HASTA con términos específicos
+#     sin cubrir -> hipótesis preliminar, no recomendación (obs. 4.4).
+#   - alertas_seguridad(): advertencias que no dependen de que haya una regla concluyente.
 
 import re
 import unicodedata
 from functools import lru_cache
 
 from config import (PESO_SINONIMO, PESO_GENERICO, UMBRAL_COINCIDENCIA,
-                    MIN_CONCEPTOS_ESPECIFICOS)
+                    MIN_CONCEPTOS_ESPECIFICOS, ZONA_GRIS_HASTA, ALERTAS_SEGURIDAD)
 
 # Cada clave es el término canónico; los valores son equivalentes REALES que usan
 # los técnicos. No se incluyen componentes ni subtipos (ej: "bomba de agua" no
@@ -43,6 +53,12 @@ SINONIMOS_AUTOMOTRIZ = {
     "valvula"    : ["valve"],
     "bomba"      : ["pump"],
     "radiador"   : ["enfriador", "cooler"],
+    "ventilador" : ["electroventilador", "electro ventilador", "abanico", "ventilador del radiador"],
+
+    # Combustible y emisiones evaporativas
+    "combustible": ["gasolina", "nafta", "bencina"],
+    "tanque"     : ["deposito", "tanque de combustible", "tanque de gasolina", "deposito de combustible"],
+    "evap"       : ["sistema evap", "emisiones evaporativas", "canister", "vapores de combustible"],
 
     # Transmisión
     "transmision": ["caja de cambios", "gearbox"],
@@ -51,7 +67,7 @@ SINONIMOS_AUTOMOTRIZ = {
     "cardan"     : ["arbol de transmision", "propshaft"],
 
     # Frenos
-    "frenos"     : ["freno", "brake", "sistema de frenado"],
+    "frenos"     : ["freno", "brake", "sistema de frenado", "frenar", "frenada"],
     "pastilla"   : ["balata", "pad", "pastillas de freno"],
     "disco"      : ["rotor", "disco de freno"],
     "abs"        : ["sistema antibloqueo", "antilock"],
@@ -73,13 +89,27 @@ SINONIMOS_AUTOMOTRIZ = {
     "humo"       : ["fumando"],
     "ruido"      : ["ruidos", "sonido"],
     "fuga"       : ["goteo", "derrame", "leak"],
-    "sobrecalentamiento": ["recalentamiento", "temperatura alta", "se calienta", "overheating"],
+    "sobrecalentamiento": ["recalentamiento", "temperatura alta", "se calienta", "overheating",
+                           "se sobrecalienta", "se recalienta", "sube la temperatura", "temperatura sube",
+                           "aguja de temperatura sube", "aumenta la temperatura", "aumento de temperatura"],
+    "no funciona": ["inactivo", "inactiva", "sin funcionar", "no se activa", "no trabaja",
+                    "no gira", "no responde", "no prende", "no enciende"],
     "no arranca" : ["no enciende", "no prende", "no jala", "no parte"],
     "pierde potencia": ["baja potencia", "sin fuerza", "no acelera",
                         "perdida de potencia", "perdida potencia", "falta de potencia"],
     "check engine": ["testigo motor", "luz check", "luz naranja", "luz amarilla motor"],
     "consumo"    : ["gasta mucho", "alto consumo", "combustible excesivo"],
     "trafico"    : ["trancon", "atasco", "embotellamiento"],
+}
+
+# Componentes concretos. Si el técnico nombra uno y la regla no lo menciona (ni literal ni por
+# equivalencia), esa regla no puede recomendarse: el técnico apunta a una parte que la regla ignora.
+# Se excluyen a propósito términos ambiguos como «arranque» (síntoma y componente) y «sensor».
+COMPONENTES = {
+    "bateria", "alternador", "fusible", "bujia", "inyector", "culata", "correa", "turbo",
+    "valvula", "bomba", "radiador", "ventilador", "tanque", "evap", "transmision", "embrague",
+    "diferencial", "cardan", "frenos", "pastilla", "disco", "abs", "suspension",
+    "amortiguador", "resorte", "direccion", "rotula", "terminal", "ecu",
 }
 
 # Términos demasiado frecuentes en las reglas: coinciden con casi cualquiera y por
@@ -140,8 +170,11 @@ def _formas(token: str) -> list[str]:
 def _concepto(original: str) -> dict:
     """Arma el concepto: término del técnico + sinónimos derivados."""
     sinonimos: list[str] = []
+    grupos: list[str] = []          # términos canónicos a los que pertenece
     for forma in _formas(original):
         for idx in _INDICE.get(forma, []):
+            if _GRUPOS[idx][0] not in grupos:
+                grupos.append(_GRUPOS[idx][0])
             for t in _GRUPOS[idx]:
                 if t != original and t not in sinonimos:
                     sinonimos.append(t)
@@ -149,7 +182,20 @@ def _concepto(original: str) -> dict:
         "original": original,
         "sinonimos": sinonimos,
         "generico": original in TERMINOS_GENERICOS,
+        "grupos": grupos,
+        "componente": any(g in COMPONENTES for g in grupos),
     }
+
+
+def alertas_seguridad(texto: str) -> list[str]:
+    """Advertencias de seguridad (config.ALERTAS_SEGURIDAD) que corresponden a lo que
+    describió el técnico. No dependen de que exista una regla concluyente."""
+    avisos: list[str] = []
+    for c in analizar_consulta(texto):
+        for g in c["grupos"]:
+            if g in ALERTAS_SEGURIDAD and ALERTAS_SEGURIDAD[g] not in avisos:
+                avisos.append(ALERTAS_SEGURIDAD[g])
+    return avisos
 
 
 def analizar_consulta(texto: str) -> list[dict]:
@@ -205,7 +251,12 @@ def puntuar_regla(conceptos: list[dict], texto_regla: str):
       derivados         [(sinónimo, original)] equivalencias que sí aplicaron
       sin_cobertura     términos del técnico que la regla no menciona
       especificos_*     cuántos conceptos no genéricos hay / se cubrieron
-      suficiente        coincidencia >= UMBRAL y cobertura mínima de conceptos específicos
+      suficiente        coincidencia >= UMBRAL, cobertura mínima de conceptos específicos y
+                        ningún componente nombrado por el técnico que la regla ignore
+      componentes_faltantes  componentes que el técnico nombró y la regla no menciona
+      sin_cobertura_especificos  términos no genéricos sin cubrir
+      zona_gris         suficiente, pero con coincidencia < ZONA_GRIS_HASTA y términos sin cubrir
+      motivo            "ok", "umbral", "componente" o "pocos_datos" (por qué no es suficiente)
     """
     texto = _sin_acentos(texto_regla)
     suma = total = 0.0
@@ -236,7 +287,16 @@ def puntuar_regla(conceptos: list[dict], texto_regla: str):
         return None   # sin relación real (solo coincidencias genéricas)
 
     coincidencia = round(suma / total * 100) if total else 0
-    minimo = min(MIN_CONCEPTOS_ESPECIFICOS, n_esp)
+    componentes_faltantes = [c["original"] for c in conceptos
+                             if c["componente"] and c["original"] in sin_cobertura]
+    sin_cob_esp = [c["original"] for c in conceptos
+                   if not c["generico"] and c["original"] in sin_cobertura]
+    # El técnico debe aportar al menos MIN_CONCEPTOS_ESPECIFICOS datos no genéricos y la regla
+    # cubrir esa misma cantidad: una descripción de un solo dato («se sobrecalienta») es
+    # demasiado general para recomendar una reparación y se piden más datos.
+    pasa_umbral = (n_esp >= MIN_CONCEPTOS_ESPECIFICOS and cub_esp >= MIN_CONCEPTOS_ESPECIFICOS
+                   and coincidencia >= UMBRAL_COINCIDENCIA)
+    suficiente = pasa_umbral and not componentes_faltantes
     return {
         "coincidencia": coincidencia,
         "originales": originales,
@@ -244,5 +304,11 @@ def puntuar_regla(conceptos: list[dict], texto_regla: str):
         "sin_cobertura": sin_cobertura,
         "especificos_total": n_esp,
         "especificos_cubiertos": cub_esp,
-        "suficiente": n_esp > 0 and cub_esp >= minimo and coincidencia >= UMBRAL_COINCIDENCIA,
+        "componentes_faltantes": componentes_faltantes,
+        "sin_cobertura_especificos": sin_cob_esp,
+        "suficiente": suficiente,
+        "zona_gris": suficiente and coincidencia < ZONA_GRIS_HASTA and bool(sin_cob_esp),
+        "motivo": ("ok" if suficiente else
+                   "componente" if componentes_faltantes and pasa_umbral else
+                   "pocos_datos" if n_esp < MIN_CONCEPTOS_ESPECIFICOS else "umbral"),
     }
