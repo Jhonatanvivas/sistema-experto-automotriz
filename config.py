@@ -35,9 +35,23 @@ TIEMPO_MAX_INFERENCIA_S = 2.0   # s — RNF3: la inferencia no debe superar 2 s
 # VALORES PROVISIONALES. Deben calibrarse con la matriz formal de pruebas
 #   (obs. 4.7) y justificarse en el documento; no se fijaron con datos reales.
 UMBRAL_COINCIDENCIA = 50        # % mínimo para recomendar; por debajo se piden más datos
-MIN_CONCEPTOS_ESPECIFICOS = 2   # términos NO genéricos que la regla debe cubrir (o todos, si hay menos)
+MIN_CONCEPTOS_ESPECIFICOS = 2   # términos NO genéricos que el técnico debe aportar y la regla cubrir
 PESO_SINONIMO = 0.6             # un término cubierto solo por sinónimo vale 60 % de uno literal
 PESO_GENERICO = 0.3             # términos como "motor" pesan poco y no bastan por sí solos
+
+# Zona gris (informe del 14/11, obs. 4.4): una regla que supera el umbral pero queda por
+# debajo de este valor Y deja sin cubrir algún término específico de lo descrito NO se
+# recomienda de inmediato: se muestra como hipótesis preliminar y se piden más datos.
+# VALOR PROVISIONAL: debe calibrarse con las pruebas F1 a F12 de la matriz.
+ZONA_GRIS_HASTA = 65            # %
+
+# Advertencias de seguridad transversales (informe del 14/11, obs. 4.4). Se muestran siempre
+# que la descripción del técnico menciona el concepto, aunque ninguna regla sea concluyente.
+# La clave es el término canónico de sinonimos.py. Cada texto debe aprobarlo el experto.
+ALERTAS_SEGURIDAD = {
+    "sobrecalentamiento": ("No abra la tapa del sistema de refrigeración con el motor caliente: "
+                           "el líquido está a presión y puede causar quemaduras graves."),
+}
 
 # Texto genérico que versiones anteriores guardaban como "protocolo de
 # seguridad" en las reglas aprendidas. Ya no se muestra al técnico.
