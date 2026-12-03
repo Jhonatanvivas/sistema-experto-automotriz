@@ -125,6 +125,10 @@ class MotorInferencia:
                 "sin_cobertura" : p["sin_cobertura"],
                 "especificos_cubiertos": p["especificos_cubiertos"],
                 "especificos_total"    : p["especificos_total"],
+                "componentes_faltantes": p["componentes_faltantes"],
+                "sin_cobertura_especificos": p["sin_cobertura_especificos"],
+                "zona_gris"     : p["zona_gris"],
+                "motivo"        : p["motivo"],
             })
 
         resultados.sort(
