@@ -29,6 +29,7 @@ from config import (TECNOLOGIAS, TECNOLOGIA_ACTIVA, etiqueta_tecnologia,
                     META_TASA_ACIERTO, TIEMPO_MAX_INFERENCIA_S, PROTOCOLO_GENERICO,
                     UMBRAL_COINCIDENCIA)  # alcance v2 + umbral de síntomas
 from database import get_conn, inicializar_bd  # conexión y tablas en Supabase
+from sinonimos import alertas_seguridad          # advertencias de seguridad por síntoma (obs. 4.4)
 
 # Inicializamos la BD una sola vez al arrancar.
 # Con Supabase esto es seguro: usa CREATE TABLE IF NOT EXISTS,
@@ -116,6 +117,7 @@ if 'logueado' not in st.session_state:
         # — Flujo de diagnóstico por síntomas —
         # igual que DTC pero con su propio estado independiente
         'paso_sint'      : 0,       # -1 = sin resultados, -2 = coincidencia insuficiente (pedir más datos),
+                                    # -3 = zona gris (hipótesis preliminar, pedir más datos),
                                     # 1 = causa 1, 2 = causa 2, 3 = reporte
         'sint_actual'    : '',      # texto del síntoma ingresado
         'sint_res'       : None,    # el dict con la regla más probable que devolvió el motor
@@ -188,6 +190,18 @@ def reset_sint():
 def reset_diag():
     """Igual que reset_sint pero para el flujo de DTC."""
     st.session_state.update({'paso_diag':0,'dtc_actual':'','dtc_inicio':0})
+
+def limpiar_dtc():
+    """Callback del botón Limpiar (modo DTC): vacía el CAMPO y el estado del flujo.
+    (Obs. 4.2, 2.ª revisión: antes solo se borraban los resultados y el código seguía escrito.)
+    El campo solo puede modificarse así, en un callback, antes de que Streamlit vuelva a dibujarlo."""
+    st.session_state["dtc_input"] = ""
+    reset_diag()
+
+def limpiar_sint():
+    """Callback del botón Limpiar (modo síntomas): vacía el campo y el estado del flujo."""
+    st.session_state["sint_input"] = ""
+    reset_sint()
 
 def _hay_precaucion(texto) -> bool:
     """True si la regla trae una precaución útil para mostrar.
@@ -570,7 +584,7 @@ else:
             st.info("🚧 **Próximamente.** El diagnóstico de vehículos híbridos y eléctricos "
                     "está planificado como trabajo futuro. Por ahora selecciona **Combustión**.")
         elif metodo == "DTC (Escáner)":
-            codigo = st.text_input("Ingrese código DTC (ej: P0300)").upper().strip()
+            codigo = st.text_input("Ingrese código DTC (ej: P0300)", key="dtc_input").upper().strip()
             c1, c2 = st.columns([1, 4])
 
             # Al presionar "Analizar", guardamos el código en session_state
@@ -594,8 +608,13 @@ else:
                     st.session_state.dtc_inicio = time.time()  # empezamos a medir el tiempo
                     st.rerun()
 
-            if c2.button("🗑️ Limpiar"):
-                reset_diag(); st.rerun()
+            c2.button("🗑️ Limpiar", on_click=limpiar_dtc, key="dtc_limpiar")
+
+            # Si el técnico cambió el código y no pulsó «Analizar», lo que hay en pantalla es de la
+            # consulta anterior: se descarta para que una consulta nueva no reutilice sus datos.
+            if st.session_state.paso_diag >= 1 and codigo != st.session_state.dtc_actual:
+                reset_diag()
+                st.info("El código cambió: pulsa «Analizar DTC» para consultar el nuevo.")
 
             # Si ya tenemos un código activo, consultamos el motor
             if st.session_state.paso_diag >= 1 and st.session_state.dtc_actual:
@@ -720,7 +739,8 @@ else:
         # El motor expande esas palabras con sinónimos técnicos automotrices
         # y busca la regla con más coincidencias en la BD.
         else:
-            sint = st.text_input("Describa la falla física (ej: 'motor pierde potencia y humo negro')")
+            sint = st.text_input("Describa la falla física (ej: 'motor pierde potencia y humo negro')",
+                                 key="sint_input")
             col_a, col_b = st.columns([1, 4])
 
             if col_a.button("🔎 Analizar Síntoma"):
@@ -743,7 +763,9 @@ else:
                         st.session_state.sint_res    = fila
                         st.session_state.sint_inicio = time.time()
                         st.session_state.sint_parcial = []
-                        st.session_state.paso_sint   = 1
+                        # Zona gris (obs. 4.4): apenas sobre el umbral y con términos sin cubrir
+                        # -> hipótesis preliminar; se piden más datos antes de las comprobaciones.
+                        st.session_state.paso_sint   = -3 if fila["zona_gris"] else 1
                     elif fila:
                         # Hay reglas relacionadas, pero la coincidencia es insuficiente
                         st.session_state.sint_res     = None
@@ -756,8 +778,17 @@ else:
                         st.session_state.paso_sint    = -1
                     st.rerun()
 
-            if col_b.button("🗑️ Limpiar"):
-                reset_sint(); st.rerun()
+            col_b.button("🗑️ Limpiar", on_click=limpiar_sint, key="sint_limpiar")
+
+            # Si cambió la descripción y no se pulsó «Analizar», se descarta el resultado anterior.
+            if st.session_state.paso_sint != 0 and sint.strip() != st.session_state.sint_actual:
+                reset_sint()
+                st.info("La descripción cambió: pulsa «Analizar Síntoma» para consultar de nuevo.")
+
+            # Advertencias de seguridad (obs. 4.4): se muestran aunque ninguna regla sea concluyente.
+            if st.session_state.paso_sint != 0:
+                for _aviso in alertas_seguridad(st.session_state.sint_actual):
+                    st.warning(f"⚠️ **Seguridad:** {_aviso}")
 
             # — Sin resultados: ofrecemos reportar el síntoma desconocido —
             if st.session_state.paso_sint == -1:
@@ -772,12 +803,20 @@ else:
 
             # — Coincidencia insuficiente: NO se recomienda reparación (obs. 4.3) —
             elif st.session_state.paso_sint == -2:
-                st.warning(
-                    f"⚠️ Los datos no bastan para recomendar un diagnóstico: ninguna regla "
-                    f"alcanza la coincidencia mínima ({UMBRAL_COINCIDENCIA}%) con lo descrito. "
-                    f"Agrega más detalle (síntoma concreto, cuándo ocurre, color del humo, "
-                    f"ruido, testigos encendidos) o ingresa el código DTC del escáner.")
                 parcial = st.session_state.get('sint_parcial', [])
+                _top = parcial[0] if parcial else {}
+                _comp = ", ".join(f"«{c}»" for c in _top.get("componentes_faltantes", []))
+                _ayuda = ("Agrega más detalle (síntoma concreto, cuándo ocurre, color del humo, "
+                          "ruido, testigos encendidos) o ingresa el código DTC del escáner.")
+                if _comp:
+                    st.warning(f"⚠️ Los datos no bastan para recomendar un diagnóstico: usted mencionó {_comp} "
+                               f"y la regla más cercana ({_top.get('coincidencia')}%) no lo cubre. {_ayuda}")
+                elif _top.get("motivo") == "pocos_datos":
+                    st.warning("⚠️ La descripción es demasiado general: aporta al menos dos datos "
+                               f"(por ejemplo, el síntoma y cuándo ocurre). {_ayuda}")
+                else:
+                    st.warning(f"⚠️ Los datos no bastan para recomendar un diagnóstico: ninguna regla "
+                               f"alcanza la coincidencia mínima ({UMBRAL_COINCIDENCIA}%) con lo descrito. {_ayuda}")
                 if parcial:
                     with st.expander("Reglas parcialmente relacionadas (no concluyentes)"):
                         for q in parcial:
@@ -792,6 +831,25 @@ else:
                     motor.registrar_caso_pendiente(
                         st.session_state.sint_actual, tipo_v,
                         "Coincidencia insuficiente con la base", "Sintoma", st.session_state.user)
+                    st.success("Síntoma reportado para futura investigación.")
+                    reset_sint()
+
+            # — Zona gris (obs. 4.4): hipótesis preliminar, todavía sin comprobaciones —
+            elif st.session_state.paso_sint == -3:
+                r = st.session_state.sint_res
+                mostrar_coincidencia(r["coincidencia"])
+                _falta = ", ".join(f"«{c}»" for c in r.get("sin_cobertura_especificos", []))
+                st.warning(f"⚠️ Coincidencia moderada ({r['coincidencia']}%): la regla no menciona {_falta}. "
+                           "Se muestra solo como hipótesis preliminar; agrega más detalle o ingresa el "
+                           "código DTC antes de intervenir.")
+                st.info(f"**Hipótesis preliminar:** {r['causa_p']}")
+                cg1, cg2 = st.columns(2)
+                if cg1.button("Ver las comprobaciones de todos modos", key="sint_gris_ver"):
+                    st.session_state.paso_sint = 1; st.rerun()
+                if cg2.button("📤 Reportar síntoma no resuelto", key="sint_rep_gris"):
+                    motor.registrar_caso_pendiente(
+                        st.session_state.sint_actual, tipo_v,
+                        "Coincidencia moderada con la base", "Sintoma", st.session_state.user)
                     st.success("Síntoma reportado para futura investigación.")
                     reset_sint()
 
