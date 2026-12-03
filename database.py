@@ -12,11 +12,24 @@
 # Cómo funciona:
 #   Leemos la URL de conexión desde st.secrets (archivo secrets.toml en
 #   Streamlit Cloud). Nunca ponemos credenciales en el código fuente.
+#
+# Cambios de la versión v3 (segunda revisión funcional, 14/11/2026: error de conexión):
+#   - Antes cada consulta abría una conexión NUEVA y `with get_conn()` no la cerraba
+#     (en psycopg2 el `with` solo confirma o revierte la transacción). Abrir una conexión
+#     por consulta es lento y frágil frente a caídas o límites del servidor; es la causa
+#     MÁS PROBABLE del error de conexión que vio el asesor, pero no está confirmada.
+#   - Ahora hay un POOL de conexiones reutilizables: al salir del `with` la conexión
+#     se devuelve al pool. Antes de reutilizar una conexión que lleva rato sin uso se
+#     comprueba que siga viva, y si falla se descarta y se abre otra (hasta 3 intentos).
+#   - Recomendado: en los secrets usar la cadena «Transaction pooler» de Supabase
+#     (puerto 6543) en lugar de la conexión directa.
 # ══════════════════════════════════════════════════════════════════════════════
 
 import hashlib
+import time
 import streamlit as st
 import psycopg2
+from psycopg2 import pool as _pool, OperationalError, InterfaceError
 from psycopg2.extras import RealDictCursor  # devuelve filas como dict, no como tuplas
 
 
@@ -30,17 +43,101 @@ def _secreto(clave: str, por_defecto: str) -> str:
 
 # ── Conexión ──────────────────────────────────────────────────────────────────
 
-def get_conn():
-    """Abre y devuelve una conexión a Supabase (PostgreSQL).
+_REVISAR_SI_INACTIVA_S = 20    # segundos sin uso tras los que se comprueba que la conexión sigue viva
+_INTENTOS = 3                  # intentos de obtener una conexión sana antes de fallar
+_ultimo_uso: dict = {}         # id(conexión) -> instante de su último uso
+
+
+@st.cache_resource(show_spinner=False)
+def _pool_conexiones():
+    """Pool compartido por todas las sesiones de la app (se crea una sola vez).
 
     La URL se lee de st.secrets["DATABASE_URL"], que en Streamlit Cloud
     se configura en el panel de la app → Settings → Secrets.
     Formato: postgresql://usuario:password@host:puerto/nombre_bd
+    El máximo de conexiones simultáneas puede cambiarse con el secreto DB_POOL_MAX (por defecto 8).
     """
-    return psycopg2.connect(
-        st.secrets["DATABASE_URL"],
-        cursor_factory=RealDictCursor   # filas como diccionarios
+    maximo = int(_secreto("DB_POOL_MAX", "8"))
+    return _pool.ThreadedConnectionPool(
+        1, maximo, st.secrets["DATABASE_URL"],
+        cursor_factory=RealDictCursor,   # filas como diccionarios
+        connect_timeout=10,
+        keepalives=1, keepalives_idle=30, keepalives_interval=10, keepalives_count=3,
     )
+
+
+class _Conexion:
+    """Conexión prestada por el pool. Se usa igual que una de psycopg2:
+
+        with get_conn() as conn:
+            cur = conn.cursor() ...
+
+    Al salir del `with` confirma (o revierte si hubo un error) y DEVUELVE la conexión al pool.
+    También funciona con `conn = get_conn() ... conn.close()`: close() la devuelve, no la cierra."""
+
+    def __init__(self, pool_, conn):
+        self._pool, self._conn, self._devuelta = pool_, conn, False
+
+    def __getattr__(self, nombre):            # cursor(), commit(), rollback()...
+        return getattr(self._conn, nombre)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, tipo, valor, tb):
+        try:
+            if not self._conn.closed:
+                if tipo is None:
+                    self._conn.commit()
+                else:
+                    self._conn.rollback()
+        finally:
+            self.close()
+        return False
+
+    def close(self):
+        if self._devuelta:
+            return
+        self._devuelta = True
+        cerrar = bool(self._conn.closed)
+        if not cerrar:
+            try:
+                self._conn.rollback()         # no devolver al pool con una transacción abierta
+            except Exception:
+                cerrar = True
+        _ultimo_uso[id(self._conn)] = time.monotonic()
+        try:
+            self._pool.putconn(self._conn, close=cerrar)
+        except Exception:
+            pass
+
+
+def get_conn():
+    """Devuelve una conexión sana del pool (ver la clase _Conexion)."""
+    ultimo_error = None
+    for intento in range(_INTENTOS):
+        pool_ = conn = None
+        try:
+            pool_ = _pool_conexiones()
+            conn = pool_.getconn()
+            if conn.closed:
+                raise InterfaceError("conexión cerrada")
+            if time.monotonic() - _ultimo_uso.get(id(conn), 0) > _REVISAR_SI_INACTIVA_S:
+                with conn.cursor() as c:      # el servidor pudo cerrar la sesión por inactividad
+                    c.execute("SELECT 1")
+                conn.rollback()
+            return _Conexion(pool_, conn)
+        except (OperationalError, InterfaceError, _pool.PoolError) as e:
+            ultimo_error = e
+            if pool_ is not None and conn is not None:
+                try:
+                    pool_.putconn(conn, close=True)   # descartar la conexión dañada
+                except Exception:
+                    pass
+            if intento == _INTENTOS - 2:
+                _pool_conexiones.clear()              # último recurso: recrear el pool
+            time.sleep(0.3 * (intento + 1))
+    raise ultimo_error
 
 
 def hash_pw(pw: str) -> str:
